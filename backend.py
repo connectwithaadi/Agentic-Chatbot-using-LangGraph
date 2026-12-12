@@ -14,7 +14,7 @@ import math
 import requests
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
 import os 
 from typing import Any
@@ -31,8 +31,8 @@ llm = ChatGroq(
 
 
 # Embeddings model
-embeddings= HuggingFaceEmbeddings(
-    model_name ="sentence-transformers/all-MiniLM-L6-v2"
+embeddings = GoogleGenerativeAIEmbeddings(
+    model="gemini-embedding-001"
 )
 
 
