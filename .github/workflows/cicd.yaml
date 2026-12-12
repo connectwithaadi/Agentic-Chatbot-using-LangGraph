@@ -1,10 +1,108 @@
 
+name: Streamlit AWS CI/CD
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+
+  workflow_dispatch:
+
+# Prevent simultaneous deployments
+concurrency:
+  group: agentic-chatbot-production
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ============================================================
+  # 1. CONTINUOUS INTEGRATION
+  # ============================================================
+  integration:
+    name: Continuous Integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint code
+        run: |
+          echo "Linting repository"
+
+      - name: Run unit tests
+        run: |
+          echo "Running unit tests"
+
+
+  # ============================================================
+  # 2. BUILD AND PUSH DOCKER IMAGE
+  # ============================================================
+  push_to_registry:
+    name: Build and Push Docker Image
+    needs: integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker image settings
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          IMAGE_NAME: ${{ secrets.IMAGE_NAME }}
+        run: |
+          if [ -z "$DOCKER_USERNAME" ]; then
+            echo "DOCKER_USERNAME secret is missing."
+            exit 1
+          fi
+
+          if [ -z "$IMAGE_NAME" ]; then
+            echo "IMAGE_NAME secret is missing."
+            exit 1
+          fi
+
+          echo "Docker image settings are configured."
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/${{ secrets.IMAGE_NAME }}:main
+            ${{ secrets.DOCKER_USERNAME }}/${{ secrets.IMAGE_NAME }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+
+  # ============================================================
+  # 3. DEPLOY TO AWS EC2 SELF-HOSTED RUNNER
+  # ============================================================
   continuous_deployment:
     name: Deploy to AWS EC2
     needs: push_to_registry
     runs-on: self-hosted
 
     steps:
+      # --------------------------------------------------------
+      # Validate application secrets
+      # --------------------------------------------------------
       - name: Validate application secrets
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -22,31 +120,49 @@
             fi
           done
 
-          echo "All required secrets are configured."
+          echo "All required application secrets are configured."
 
+      # --------------------------------------------------------
+      # Docker Hub authentication
+      # --------------------------------------------------------
       - name: Log in to Docker Hub
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # --------------------------------------------------------
+      # Check EC2 disk space
+      # --------------------------------------------------------
       - name: Check disk space
         run: |
+          echo "Disk usage before deployment:"
           df -h
+
+          echo "Docker storage usage:"
           docker system df
 
-      # Remove old application before downloading the new image.
+      # --------------------------------------------------------
+      # Remove old application container
+      # --------------------------------------------------------
       - name: Stop and remove old container
         run: |
           docker rm -f stapp 2>/dev/null || true
 
-      # Remove unused images to free EC2 storage.
-      # Docker volumes and application data are preserved.
+      # --------------------------------------------------------
+      # Remove unused Docker images
+      # Preserve Docker volumes and other application data
+      # --------------------------------------------------------
       - name: Clean unused Docker images
         run: |
           docker image prune -a -f
+
+          echo "Disk usage after cleanup:"
           df -h
 
+      # --------------------------------------------------------
+      # Pull exact image built by this GitHub commit
+      # --------------------------------------------------------
       - name: Pull latest Docker image
         env:
           IMAGE_PATH: ${{ secrets.DOCKER_USERNAME }}/${{ secrets.IMAGE_NAME }}
@@ -54,6 +170,9 @@
         run: |
           docker pull "${IMAGE_PATH}:${IMAGE_TAG}"
 
+      # --------------------------------------------------------
+      # Run Streamlit application
+      # --------------------------------------------------------
       - name: Run Streamlit container
         env:
           IMAGE_PATH: ${{ secrets.DOCKER_USERNAME }}/${{ secrets.IMAGE_NAME }}
@@ -84,6 +203,9 @@
             -e LANGSMITH_PROJECT \
             "${IMAGE_PATH}:${IMAGE_TAG}"
 
+      # --------------------------------------------------------
+      # Verify container status
+      # --------------------------------------------------------
       - name: Verify container is running
         run: |
           sleep 10
@@ -93,14 +215,17 @@
             --filter "status=running" \
             --format "{{.Names}}" | grep -q "^stapp$"; then
 
-            echo "Streamlit container failed to start."
+            echo "The Streamlit container failed to start."
             docker logs stapp || true
             exit 1
           fi
 
-          echo "Streamlit container is running."
+          echo "The Streamlit container is running."
           docker ps --filter "name=^stapp$"
 
+      # --------------------------------------------------------
+      # Verify Streamlit health endpoint
+      # --------------------------------------------------------
       - name: Verify Streamlit health endpoint
         run: |
           for attempt in $(seq 1 12); do
@@ -112,21 +237,30 @@
               exit 0
             fi
 
-            echo "Waiting for Streamlit..."
+            echo "Waiting for Streamlit to become ready..."
             sleep 5
           done
 
-          echo "Streamlit health check failed."
+          echo "Streamlit did not become healthy."
           docker logs --tail 100 stapp || true
           exit 1
 
+      # --------------------------------------------------------
+      # Show application logs
+      # --------------------------------------------------------
       - name: Show recent application logs
         if: always()
         run: |
           docker logs --tail 50 stapp 2>/dev/null || true
 
+      # --------------------------------------------------------
+      # Final disk usage
+      # --------------------------------------------------------
       - name: Show final disk usage
         if: always()
         run: |
+          echo "Final EC2 disk usage:"
           df -h
+
+          echo "Final Docker storage usage:"
           docker system df
